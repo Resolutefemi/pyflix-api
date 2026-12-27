@@ -1,7 +1,8 @@
 use axum::{
+    body::Body,
     extract::{Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -264,6 +265,104 @@ async fn moviebox_streams(
             })),
         )
     }
+}
+
+#[derive(Deserialize)]
+struct StreamProxyParams {
+    url: String,
+    name: Option<String>,
+}
+
+fn is_allowed_media_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "hakunaymatata.com"
+        || h.ends_with(".hakunaymatata.com")
+        || h == "pdkvzojivp.xyz"
+        || h.ends_with(".pdkvzojivp.xyz")
+}
+
+async fn moviebox_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(p): Query<StreamProxyParams>,
+) -> Response {
+    let Ok(parsed) = reqwest::Url::parse(p.url.trim()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid url" }))).into_response();
+    };
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "https" || !is_allowed_media_host(host) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host not allowed" }))).into_response();
+    }
+
+    let raw_name = p.name.unwrap_or_else(|| "pyflix-video.mp4".to_string());
+    let safe_name: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+        .collect();
+    let filename = if safe_name.ends_with(".mp4") || safe_name.ends_with(".mkv") {
+        safe_name
+    } else if safe_name.trim().is_empty() {
+        "pyflix-video.mp4".to_string()
+    } else {
+        format!("{}.mp4", safe_name.trim())
+    };
+
+    let mut req = state
+        .http
+        .get(parsed)
+        .header(header::USER_AGENT, "PyFlix/2.0");
+    if let Some(range) = headers.get(header::RANGE) {
+        req = req.header(header::RANGE, range);
+    }
+
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if !upstream.status().is_success() && status != StatusCode::PARTIAL_CONTENT {
+        return (
+            status,
+            Json(json!({ "error": format!("Upstream HTTP {}", upstream.status()) })),
+        )
+            .into_response();
+    }
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(
+            header::CONTENT_TYPE,
+            upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("video/mp4"),
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header(header::ACCEPT_RANGES, "bytes");
+
+    if let Some(len) = upstream.headers().get(header::CONTENT_LENGTH) {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+
+    let stream = upstream.bytes_stream();
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Deserialize)]
@@ -585,6 +684,7 @@ async fn main() {
         .route("/api/moviebox/search", get(moviebox_search))
         .route("/api/moviebox/details", get(moviebox_details))
         .route("/api/moviebox/streams", get(moviebox_streams))
+        .route("/api/moviebox/stream", get(moviebox_stream))
         .route("/api/movies", get(movies))
         .route("/api/anime", get(anime))
         .route("/api/releases", get(releases))
