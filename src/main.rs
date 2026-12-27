@@ -28,6 +28,8 @@ struct CacheEntry {
 #[derive(Clone)]
 struct AppState {
     http: Client,
+    mb: Arc<MovieBoxService>,
+    mb_ready: Arc<tokio::sync::OnceCell<()>>,
     cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
 }
 
@@ -40,7 +42,21 @@ impl AppState {
             .expect("reqwest client");
         Self {
             http,
+            mb: Arc::new(MovieBoxService::new()),
+            mb_ready: Arc::new(tokio::sync::OnceCell::new()),
             cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    async fn ensure_moviebox(&self, kind: ProviderKind) {
+        if matches!(kind, ProviderKind::MovieBox) {
+            let mb = self.mb.clone();
+            let _ = self
+                .mb_ready
+                .get_or_init(|| async move {
+                    let _ = mb.init_moviebox().await;
+                })
+                .await;
         }
     }
 
@@ -116,19 +132,16 @@ async fn moviebox_search(
     }
 
     let kind = parse_provider(&provider);
-    let svc = MovieBoxService::new();
-    if matches!(kind, ProviderKind::MovieBox) {
-        let _ = svc.init_moviebox().await;
-    }
+    state.ensure_moviebox(kind).await;
 
-    match svc.search_typed(kind, &q, page).await {
+    match state.mb.search_typed(kind, &q, page).await {
         Ok(items) => {
             let body = json!({ "ok": true, "provider": provider, "items": items });
             state.set_cached(cache_key, body.clone(), 600).await;
             (StatusCode::OK, Json(body))
         }
         Err(err) => (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "ok": false, "provider": provider, "error": err.to_string() })),
         ),
     }
@@ -159,19 +172,16 @@ async fn moviebox_details(
     }
 
     let kind = parse_provider(&provider);
-    let svc = MovieBoxService::new();
-    if matches!(kind, ProviderKind::MovieBox) {
-        let _ = svc.init_moviebox().await;
-    }
+    state.ensure_moviebox(kind).await;
 
-    match svc.details_typed(kind, &id).await {
+    match state.mb.details_typed(kind, &id).await {
         Ok(item) => {
             let body = json!({ "ok": true, "provider": provider, "item": item });
             state.set_cached(cache_key, body.clone(), 900).await;
             (StatusCode::OK, Json(body))
         }
         Err(err) => (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "ok": false, "provider": provider, "error": err.to_string() })),
         ),
     }
@@ -191,8 +201,8 @@ async fn moviebox_streams(
 ) -> impl IntoResponse {
     let provider = p.provider.unwrap_or_else(|| "moviebox".to_string());
     let id = p.id.trim().to_string();
-    let season = p.season.unwrap_or(1).max(1);
-    let episode = p.episode.unwrap_or(1).max(1);
+    let season = p.season.unwrap_or(0);
+    let episode = p.episode.unwrap_or(0);
     if id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -206,27 +216,53 @@ async fn moviebox_streams(
     }
 
     let kind = parse_provider(&provider);
-    let svc = MovieBoxService::new();
-    if matches!(kind, ProviderKind::MovieBox) {
-        let _ = svc.init_moviebox().await;
+    state.ensure_moviebox(kind).await;
+
+    let mut last_err: Option<String> = None;
+    let attempts = if season == 0 && episode == 0 {
+        vec![(0usize, 0usize), (1, 1)]
+    } else {
+        vec![(season, episode)]
+    };
+
+    for (s, e) in attempts {
+        match state.mb.episode_streams(kind, &id, s, e).await {
+            Ok(releases) if !releases.is_empty() => {
+                let body = json!({
+                    "ok": true,
+                    "provider": provider,
+                    "season": s,
+                    "episode": e,
+                    "releases": releases
+                });
+                state.set_cached(cache_key, body.clone(), 300).await;
+                return (StatusCode::OK, Json(body));
+            }
+            Ok(_) => {
+                last_err = None;
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+            }
+        }
     }
 
-    match svc.episode_streams(kind, &id, season, episode).await {
-        Ok(releases) => {
-            let body = json!({
+    if let Some(err) = last_err {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "ok": false, "provider": provider, "error": err })),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Json(json!({
                 "ok": true,
                 "provider": provider,
                 "season": season,
                 "episode": episode,
-                "releases": releases
-            });
-            state.set_cached(cache_key, body.clone(), 300).await;
-            (StatusCode::OK, Json(body))
-        }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "provider": provider, "error": err.to_string() })),
-        ),
+                "releases": []
+            })),
+        )
     }
 }
 
